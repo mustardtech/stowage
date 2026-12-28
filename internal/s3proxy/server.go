@@ -204,6 +204,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Echo Origin on every actual response so cross-origin clients can
 	// read it. Safe to call unconditionally — no-op when no rule matches.
 	decorateCORS(corsRules, w, r)
+	if len(corsRules) > 0 {
+		// This bucket's CORS answer is ours: drop whatever the backend
+		// says about CORS when its response is copied back.
+		r = r.WithContext(withProxyCORS(r.Context()))
+	}
 
 	out := s.serve(w, r, reqID)
 	elapsed := time.Since(start).Seconds()
@@ -500,12 +505,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, reqID string) ser
 // hop-by-hop headers and capturing 5xx body snippets for logs. Shared by the
 // signed and anonymous paths.
 func (s *Server) streamResponse(w http.ResponseWriter, resp *http.Response, outReq *http.Request, op, reqID string) {
+	ownsCORS := hasProxyCORS(outReq.Context())
 	for k, vs := range resp.Header {
 		lk := strings.ToLower(k)
 		if _, strip := stripInbound[lk]; strip {
 			continue
 		}
 		if lk == "server" {
+			continue
+		}
+		if ownsCORS && isUpstreamCORSHeader(lk, vs) {
 			continue
 		}
 		for _, v := range vs {
