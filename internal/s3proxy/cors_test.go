@@ -4,6 +4,7 @@
 package s3proxy
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -282,4 +283,86 @@ func TestCORS_MatchHelper(t *testing.T) {
 			}
 		})
 	}
+}
+
+// corsEchoUpstream stands in for a backend that answers CORS for any
+// origin by itself, as SeaweedFS does by default.
+func corsEchoUpstream(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if o := r.Header.Get("Origin"); o != "" {
+			w.Header().Set("Access-Control-Allow-Origin", o)
+			w.Header().Set("Access-Control-Allow-Headers", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD")
+			w.Header().Set("Access-Control-Expose-Headers", "ETag, Content-Length")
+			w.Header().Add("Vary", "Origin")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// corsPut sends a signed PUT with an Origin header, so the request
+// passes auth and reaches the backend, as a browser upload does.
+func corsPut(t *testing.T, proxyURL, origin string) *http.Response {
+	t.Helper()
+	body := []byte("data")
+	req, err := http.NewRequest(http.MethodPut, proxyURL+"/"+testPostBucket+"/k", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Origin", origin)
+	signVirtual(t, req, testPostAKID, testPostSecret, body)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	return resp
+}
+
+// A backend that also answers CORS must not double the headers: a
+// browser rejects a response with two Access-Control-Allow-Origin values.
+func TestCORS_BackendCORSHeadersNotDuplicated(t *testing.T) {
+	ups := httptest.NewServer(corsEchoUpstream(newUpstream()))
+	defer ups.Close()
+	proxy := newCORSTestServer(t, ups, newPostCred(), map[string][]BucketCORSRule{
+		testPostBucket: {{
+			AllowedOrigins: []string{"https://app.example.com"},
+			AllowedMethods: []string{"GET", "PUT"},
+		}},
+	})
+	defer proxy.Close()
+
+	resp := corsPut(t, proxy.URL, "https://app.example.com")
+
+	require.Equal(t, []string{"https://app.example.com"}, resp.Header.Values("Access-Control-Allow-Origin"))
+	require.Len(t, resp.Header.Values("Access-Control-Expose-Headers"), 1)
+	require.Equal(t, []string{"Origin"}, resp.Header.Values("Vary"))
+	require.Empty(t, resp.Header.Values("Access-Control-Allow-Methods"))
+	require.Empty(t, resp.Header.Values("Access-Control-Allow-Headers"))
+}
+
+// The bucket's rules decide which origins are allowed, not the backend.
+func TestCORS_BackendCORSHeadersDroppedForDisallowedOrigin(t *testing.T) {
+	ups := httptest.NewServer(corsEchoUpstream(newUpstream()))
+	defer ups.Close()
+	proxy := newCORSTestServer(t, ups, newPostCred(), map[string][]BucketCORSRule{
+		testPostBucket: {{
+			AllowedOrigins: []string{"https://app.example.com"},
+			AllowedMethods: []string{"GET"},
+		}},
+	})
+	defer proxy.Close()
+
+	resp := corsPut(t, proxy.URL, "https://evil.example.com")
+
+	require.Empty(t, resp.Header.Values("Access-Control-Allow-Origin"))
+}
+
+// A bucket with no rules here keeps the backend's CORS answer as before.
+func TestCORS_BackendCORSHeadersKeptWithoutRules(t *testing.T) {
+	ups := httptest.NewServer(corsEchoUpstream(newUpstream()))
+	defer ups.Close()
+	proxy := newCORSTestServer(t, ups, newPostCred(), nil)
+	defer proxy.Close()
+
+	resp := corsPut(t, proxy.URL, "https://any.example.com")
+
+	require.Equal(t, []string{"https://any.example.com"}, resp.Header.Values("Access-Control-Allow-Origin"))
 }

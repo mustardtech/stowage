@@ -4,6 +4,7 @@
 package s3proxy
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -181,4 +182,41 @@ func decorateCORS(rules []BucketCORSRule, w http.ResponseWriter, r *http.Request
 	}
 	h.Set("Access-Control-Expose-Headers", strings.Join(exposed, ", "))
 	h.Add("Vary", "Origin")
+}
+
+// proxyCORSKey marks a request for a bucket that has CORS rules here.
+type proxyCORSKey struct{}
+
+// withProxyCORS marks the request as one whose CORS answer the proxy
+// owns. The upstream request is built from this context, so the mark
+// reaches streamResponse.
+func withProxyCORS(ctx context.Context) context.Context {
+	return context.WithValue(ctx, proxyCORSKey{}, true)
+}
+
+func hasProxyCORS(ctx context.Context) bool {
+	owned, _ := ctx.Value(proxyCORSKey{}).(bool)
+	return owned
+}
+
+// isUpstreamCORSHeader reports whether a backend response header is part
+// of the backend's own CORS answer. Some backends (SeaweedFS) answer
+// CORS for any origin by default. Copied through next to the proxy's
+// answer, that gives two Access-Control-Allow-Origin headers, which a
+// browser rejects, and it lets origins through that the bucket's rules
+// do not allow. lk is the lower-case header name.
+func isUpstreamCORSHeader(lk string, values []string) bool {
+	if strings.HasPrefix(lk, "access-control-") {
+		return true
+	}
+	// "Vary: Origin" belongs to the CORS answer; the proxy adds its own.
+	if lk == "vary" {
+		for _, v := range values {
+			if !strings.EqualFold(strings.TrimSpace(v), "Origin") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
